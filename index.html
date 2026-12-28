@@ -271,7 +271,7 @@
             </div>
 
             <p class="text-center text-sm text-slate-500 mt-4">
-              Posisikan QR Code kartu pelajar siswa di dalam kotak pemindai. Data tersimpan otomatis dan kamera siap memindai siswa berikutnya.
+              Posisikan QR Code kartu pelajar siswa di dalam kotak pemindai. Kamera tetap aktif terus sehingga dapat memindai siswa berikutnya tanpa jeda.
             </p>
           </div>
 
@@ -323,14 +323,8 @@
 
             <div id="manual-feedback" class="hidden mt-4 rounded-xl px-4 py-3 text-sm font-medium"></div>
 
-            <div class="mt-5 pt-4 border-t border-slate-100">
-              <button
-                id="btn-save-manual"
-                type="button"
-                class="w-full h-12 rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-[0.99] text-white font-semibold text-sm transition disabled:opacity-50"
-              >
-                Simpan Absensi
-              </button>
+            <div class="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-500">
+              Setiap pilihan status otomatis langsung tersimpan per siswa.
             </div>
           </div>
         </section>
@@ -377,7 +371,13 @@
 
     let html5Qr = null;
     let currentCameraId = null;
-    let isScannerBusy = false;
+    let isScanInFlight = false;
+    let lastScannedCode = "";
+    let lastScannedAt = 0;
+    let isStartingCamera = false;
+    let manualRowState = {};
+    let manualRequestToken = {};
+    let scanToastTimer = null;
     let torchEnabled = false;
     let torchSupported = false;
 
@@ -594,23 +594,24 @@
       }
     });
 
-    async function initAndStartScanner(preferredCameraId) {
-      $("camera-overlay").classList.add("hidden");
-      if (!window.Html5Qrcode) {
-        $("camera-overlay-text").textContent = "Library pemindai QR belum termuat. Periksa koneksi internet Anda.";
-        $("camera-overlay").classList.remove("hidden");
-        return;
+    function formatCameraError(err) {
+      const msg = String((err && err.message) || err || "");
+      if (/NotAllowedError|Permission/i.test(msg)) {
+        return "Izin kamera ditolak. Izinkan akses kamera di browser lalu coba lagi.";
       }
+      if (/NotReadableError|Could not start video source|TrackStartError/i.test(msg)) {
+        return "Kamera sedang dipakai aplikasi/tab lain atau tidak dapat diakses. Tutup aplikasi kamera lain lalu coba lagi.";
+      }
+      if (/NotFoundError|Requested device not found/i.test(msg)) {
+        return "Perangkat kamera tidak ditemukan pada perangkat ini.";
+      }
+      return "Kamera belum aktif. " + msg;
+    }
 
+    async function refreshCameraList() {
       try {
-        if (!html5Qr) {
-          html5Qr = new Html5Qrcode("qr-reader");
-        }
         const cameras = await Html5Qrcode.getCameras();
-        if (!cameras || cameras.length === 0) {
-          throw new Error("Kamera tidak ditemukan pada perangkat ini.");
-        }
-
+        if (!cameras || !cameras.length) return;
         const select = $("camera-select");
         select.innerHTML = "";
         cameras.forEach((cam, idx) => {
@@ -619,34 +620,110 @@
           opt.textContent = cam.label || "Kamera " + (idx + 1);
           select.appendChild(opt);
         });
-
-        let selectedId = preferredCameraId || currentCameraId;
-        if (!selectedId || !cameras.some((c) => c.id === selectedId)) {
-          const backCam = cameras.find((c) => /back|rear|environment|belakang/i.test(c.label));
-          selectedId = backCam ? backCam.id : cameras[0].id;
+        let activeLabel = "";
+        try {
+          const video = document.querySelector("#qr-reader video");
+          const stream = video && video.srcObject;
+          const track = stream && stream.getVideoTracks && stream.getVideoTracks()[0];
+          activeLabel = (track && track.label) || "";
+        } catch {}
+        const match = activeLabel && cameras.find((c) => c.label === activeLabel);
+        if (match) {
+          currentCameraId = match.id;
+          select.value = match.id;
+        } else if (currentCameraId && cameras.some((c) => c.id === currentCameraId)) {
+          select.value = currentCameraId;
+        } else {
+          currentCameraId = cameras[0].id;
+          select.value = currentCameraId;
         }
-        currentCameraId = selectedId;
-        select.value = selectedId;
+      } catch {}
+    }
 
+    async function initAndStartScanner(explicitCameraId) {
+      if (isStartingCamera) return;
+      isStartingCamera = true;
+      $("camera-overlay").classList.add("hidden");
+
+      if (!window.Html5Qrcode) {
+        $("camera-overlay-text").textContent = "Pemindai QR belum termuat. Periksa koneksi internet Anda.";
+        $("camera-overlay").classList.remove("hidden");
+        isStartingCamera = false;
+        return;
+      }
+
+      try {
         await stopScanner();
         if (activeTab !== "scan") return;
 
-        await html5Qr.start(
-          selectedId,
-          {
-            fps: 12,
-            qrbox: { width: 220, height: 220 },
-            aspectRatio: 1.0,
+        if (!html5Qr) {
+          const options = { verbose: false, useBarCodeDetectorIfSupported: true };
+          if (window.Html5QrcodeSupportedFormats) {
+            options.formatsToSupport = [Html5QrcodeSupportedFormats.QR_CODE];
+          }
+          html5Qr = new Html5Qrcode("qr-reader", options);
+        }
+
+        const scanConfig = {
+          fps: 20,
+          disableFlip: false,
+          qrbox: function (vw, vh) {
+            const size = Math.max(180, Math.floor(Math.min(vw, vh) * 0.72));
+            return { width: size, height: size };
           },
-          onQrDecoded,
-          () => {}
-        );
+        };
+
+        const candidates = [];
+        if (explicitCameraId) {
+          candidates.push(explicitCameraId);
+          candidates.push({ deviceId: { ideal: explicitCameraId } });
+        } else {
+          candidates.push({ facingMode: "environment" });
+          candidates.push({ facingMode: "user" });
+        }
+
+        let started = false;
+        let lastErr = null;
+        for (let i = 0; i < candidates.length; i++) {
+          if (activeTab !== "scan") return;
+          try {
+            await html5Qr.start(candidates[i], scanConfig, onQrDecoded, function () {});
+            started = true;
+            break;
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+
+        if (!started && activeTab === "scan") {
+          try {
+            const devices = await Html5Qrcode.getCameras();
+            for (let j = 0; j < devices.length; j++) {
+              if (activeTab !== "scan") return;
+              try {
+                await html5Qr.start(devices[j].id, scanConfig, onQrDecoded, function () {});
+                currentCameraId = devices[j].id;
+                started = true;
+                break;
+              } catch (err) {
+                lastErr = err;
+              }
+            }
+          } catch (err) {
+            lastErr = lastErr || err;
+          }
+        }
+
+        if (!started) throw lastErr || new Error("Could not start video source");
 
         enforceVideoPlaysInline();
+        await refreshCameraList();
         await checkTorchCapability();
       } catch (err) {
-        $("camera-overlay-text").textContent = "Izin kamera diperlukan untuk memindai QR Code. (" + (err.message || err) + ")";
+        $("camera-overlay-text").textContent = formatCameraError(err);
         $("camera-overlay").classList.remove("hidden");
+      } finally {
+        isStartingCamera = false;
       }
     }
 
@@ -657,38 +734,32 @@
       if (html5Qr && html5Qr.isScanning) {
         try {
           await html5Qr.stop();
-        } catch {
-          // Abaikan saat transisi cepat
-        }
+          await new Promise((r) => setTimeout(r, 120));
+        } catch {}
       }
     }
 
     $("camera-select").addEventListener("change", (e) => {
-      initAndStartScanner(e.target.value);
+      currentCameraId = e.target.value;
+      initAndStartScanner(currentCameraId);
     });
 
     $("btn-retry-camera").addEventListener("click", () => {
-      initAndStartScanner();
+      initAndStartScanner(currentCameraId || undefined);
     });
 
-    function showScanSuccessToast(title, detail) {
+    function showScanToast(bgClass, title, detail, autoHideMs) {
+      if (scanToastTimer) clearTimeout(scanToastTimer);
       $("scan-error-toast").classList.add("hidden");
+      const el = $("scan-toast");
+      el.className = "absolute top-4 left-4 right-4 z-20 rounded-xl text-white px-4 py-3 shadow-lg flex items-center gap-3 " + bgClass;
       $("scan-toast-title").textContent = title;
-      $("scan-toast-detail").textContent = detail;
-      $("scan-toast").classList.remove("hidden");
-      setTimeout(() => {
-        $("scan-toast").classList.add("hidden");
-      }, 1500);
-    }
-
-    function showScanErrorToast(msg) {
-      $("scan-toast").classList.add("hidden");
-      const el = $("scan-error-toast");
-      el.textContent = msg;
-      el.classList.remove("hidden");
-      setTimeout(() => {
-        el.classList.add("hidden");
-      }, 2000);
+      $("scan-toast-detail").textContent = detail || "";
+      if (autoHideMs) {
+        scanToastTimer = setTimeout(() => {
+          el.classList.add("hidden");
+        }, autoHideMs);
+      }
     }
 
     function renderRecentScans() {
@@ -711,46 +782,50 @@
       ).join("");
     }
 
+    // Pemindaian tanpa pause/resume video sehingga kamera selalu aktif dan instan
     async function onQrDecoded(decodedText) {
-      if (isScannerBusy) return;
-      isScannerBusy = true;
+      const code = String(decodedText || "").trim();
+      if (!code) return;
+      const now = Date.now();
+      if (isScanInFlight) return;
+      if (code === lastScannedCode && now - lastScannedAt < 2500) return;
+
+      isScanInFlight = true;
+      lastScannedCode = code;
+      lastScannedAt = now;
+
+      try { if (navigator.vibrate) navigator.vibrate(60); } catch {}
+      showScanToast("bg-blue-600", "Menyimpan absensi...", "NIS " + code);
 
       try {
-        if (html5Qr && html5Qr.isScanning) {
-          html5Qr.pause(true);
-        }
         const resp = await callApi({
           action: "absenQR",
-          nis: decodedText.trim(),
+          nis: code,
           dicatat_oleh: currentUser ? currentUser.nama_guru : "Guru",
         });
 
         if (!resp.success) {
-          showScanErrorToast(resp.message || "Gagal menyimpan absensi.");
+          showScanToast("bg-red-600", resp.message || "Gagal menyimpan absensi.", "", 1800);
+          lastScannedCode = "";
+          lastScannedAt = 0;
         } else {
           const log = resp.data.log;
           recentScans.unshift(log);
           renderRecentScans();
-          showScanSuccessToast(
+          showScanToast(
+            "bg-emerald-600",
             "Absensi Tersimpan!",
-            log.nama_siswa + " · Hadir (" + log.waktu.slice(0, 5) + ")"
+            log.nama_siswa + " · Hadir (" + log.waktu.slice(0, 5) + ")",
+            1500
           );
         }
       } catch (err) {
-        showScanErrorToast(err.message || "Koneksi terputus saat menyimpan.");
+        showScanToast("bg-red-600", err.message || "Koneksi terputus saat menyimpan.", "", 2000);
+        lastScannedCode = "";
+        lastScannedAt = 0;
+      } finally {
+        setTimeout(() => { isScanInFlight = false; }, 450);
       }
-
-      // Otomatis kembali memindai setelah 1.5 detik tanpa perlu klik
-      setTimeout(() => {
-        if (html5Qr && activeTab === "scan") {
-          try {
-            html5Qr.resume();
-          } catch {
-            // ignore
-          }
-        }
-        isScannerBusy = false;
-      }, 1500);
     }
 
     // ---------- Absensi Manual ----------
@@ -825,6 +900,12 @@
 
       container.innerHTML = list.map((st) => {
         const selected = manualSelections[st.nis] || "";
+        const rowState = manualRowState[st.nis] || "";
+        let stateHtml = "";
+        if (rowState === "saving") stateHtml = '<span class="text-blue-600 font-sans font-medium">Menyimpan...</span>';
+        else if (rowState === "saved") stateHtml = '<span class="text-emerald-700 font-sans font-medium">Tersimpan</span>';
+        else if (rowState === "error") stateHtml = '<span class="text-red-600 font-sans font-medium">Gagal</span>';
+
         const buttons = statuses.map((btn) => {
           const isActive = selected === btn.key;
           const cls = isActive
@@ -841,7 +922,7 @@
               '</div>' +
               '<div class="min-w-0">' +
                 '<div class="text-sm font-semibold text-slate-900 truncate">' + escapeHtml(st.nama_siswa) + '</div>' +
-                '<div class="text-xs text-slate-500 font-mono tabular-nums">NIS ' + escapeHtml(st.nis) + '</div>' +
+                '<div class="flex items-center gap-2 text-xs text-slate-500 font-mono tabular-nums"><span>NIS ' + escapeHtml(st.nis) + '</span>' + stateHtml + '</div>' +
               '</div>' +
             '</div>' +
             '<div class="flex items-center gap-1.5 shrink-0">' + buttons + '</div>' +
@@ -851,72 +932,93 @@
 
       container.querySelectorAll(".status-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
-          const nis = btn.dataset.nis;
-          const status = btn.dataset.status;
-          if (manualSelections[nis] === status) {
-            delete manualSelections[nis];
-          } else {
-            manualSelections[nis] = status;
-          }
-          renderManualList();
+          autoSaveStudentStatus(btn.dataset.nis, btn.dataset.status);
         });
       });
+    }
+
+    // Auto-simpan per siswa setiap kali tombol Hadir/Izin/Sakit/Alpa diklik
+    async function autoSaveStudentStatus(nis, status) {
+      const student = allStudents.find((s) => s.nis === nis);
+      if (!student) return;
+
+      const prevStatus = manualSelections[nis];
+      const token = (manualRequestToken[nis] || 0) + 1;
+      manualRequestToken[nis] = token;
+
+      manualSelections[nis] = status;
+      manualRowState[nis] = "saving";
+      $("manual-feedback").classList.add("hidden");
+      renderManualList();
+
+      try {
+        const resp = await callApi({
+          action: "absenManual",
+          data: [{ nis: student.nis, nama_siswa: student.nama_siswa, kelas: student.kelas, status: status }],
+          dicatat_oleh: currentUser ? currentUser.nama_guru : "Guru",
+        });
+        if (manualRequestToken[nis] !== token) return;
+        if (!resp.success) throw new Error(resp.message || "Gagal menyimpan absensi.");
+        manualRowState[nis] = "saved";
+        renderManualList();
+      } catch (err) {
+        if (manualRequestToken[nis] !== token) return;
+        if (prevStatus) manualSelections[nis] = prevStatus;
+        else delete manualSelections[nis];
+        manualRowState[nis] = "error";
+        renderManualList();
+        const feedback = $("manual-feedback");
+        feedback.className = "mt-4 rounded-xl px-4 py-3 text-sm font-medium bg-red-50 border border-red-200 text-red-700";
+        feedback.textContent = err.message;
+        feedback.classList.remove("hidden");
+      }
     }
 
     $("manual-kelas").addEventListener("change", renderManualList);
     $("manual-search").addEventListener("input", renderManualList);
 
-    $("btn-mark-all-hadir").addEventListener("click", () => {
+    $("btn-mark-all-hadir").addEventListener("click", async () => {
       const kelas = $("manual-kelas").value;
-      allStudents.forEach((st) => {
-        if (!kelas || st.kelas === kelas) {
-          manualSelections[st.nis] = "Hadir";
-        }
+      const targets = allStudents.filter((st) => !kelas || st.kelas === kelas);
+      if (!targets.length) return;
+
+      const btn = $("btn-mark-all-hadir");
+      btn.disabled = true;
+      btn.textContent = "Menyimpan...";
+      targets.forEach((st) => {
+        manualSelections[st.nis] = "Hadir";
+        manualRowState[st.nis] = "saving";
       });
       renderManualList();
-    });
 
-    $("btn-save-manual").addEventListener("click", async () => {
-      const kelas = $("manual-kelas").value;
-      const items = allStudents
-        .filter((st) => (!kelas || st.kelas === kelas) && manualSelections[st.nis])
-        .map((st) => ({
+      try {
+        const items = targets.map((st) => ({
           nis: st.nis,
           nama_siswa: st.nama_siswa,
           kelas: st.kelas,
-          status: manualSelections[st.nis],
+          status: "Hadir",
         }));
-
-      const feedback = $("manual-feedback");
-      if (!items.length) {
-        feedback.className = "mt-4 rounded-xl px-4 py-3 text-sm font-medium bg-amber-50 border border-amber-200 text-amber-800";
-        feedback.textContent = "Pilih status minimal satu siswa sebelum menyimpan.";
-        feedback.classList.remove("hidden");
-        return;
-      }
-
-      const btn = $("btn-save-manual");
-      btn.disabled = true;
-      btn.textContent = "Menyimpan...";
-      feedback.classList.add("hidden");
-
-      try {
         const resp = await callApi({
           action: "absenManual",
           data: items,
           dicatat_oleh: currentUser ? currentUser.nama_guru : "Guru",
         });
-        if (!resp.success) throw new Error(resp.message || "Gagal menyimpan absensi.");
+        if (!resp.success) throw new Error(resp.message || "Gagal menyimpan semua siswa.");
+        targets.forEach((st) => { manualRowState[st.nis] = "saved"; });
+        const feedback = $("manual-feedback");
         feedback.className = "mt-4 rounded-xl px-4 py-3 text-sm font-medium bg-emerald-50 border border-emerald-200 text-emerald-800";
-        feedback.textContent = resp.message || "Absensi manual berhasil disimpan!";
+        feedback.textContent = "Semua siswa (" + targets.length + ") otomatis tersimpan Hadir.";
         feedback.classList.remove("hidden");
       } catch (err) {
+        targets.forEach((st) => { manualRowState[st.nis] = "error"; });
+        const feedback = $("manual-feedback");
         feedback.className = "mt-4 rounded-xl px-4 py-3 text-sm font-medium bg-red-50 border border-red-200 text-red-700";
         feedback.textContent = err.message;
         feedback.classList.remove("hidden");
       } finally {
         btn.disabled = false;
-        btn.textContent = "Simpan Absensi";
+        btn.textContent = "Tandai Semua Hadir";
+        renderManualList();
       }
     });
 
