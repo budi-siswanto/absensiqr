@@ -782,59 +782,135 @@
       ).join("");
     }
 
-    // Pemindaian tanpa pause/resume video sehingga kamera selalu aktif dan instan
-    async function onQrDecoded(decodedText) {
+    function getDeviceTimestamp() {
+      const now = new Date();
+      const y = now.getFullYear();
+      const m = String(now.getMonth() + 1).padStart(2, "0");
+      const d = String(now.getDate()).padStart(2, "0");
+      const hh = String(now.getHours()).padStart(2, "0");
+      const mm = String(now.getMinutes()).padStart(2, "0");
+      const ss = String(now.getSeconds()).padStart(2, "0");
+      let tz = "";
+      try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
+      return { tanggal: y + "-" + m + "-" + d, waktu: hh + ":" + mm + ":" + ss, timezone: tz };
+    }
+
+    let todayLogsMap = {};
+    let scanQueue = Promise.resolve();
+    let lastAlertCode = "";
+    let lastAlertAt = 0;
+
+    // Pemindaian instan: cek lokal 0ms + batasi 1x/hari + antre kirim ke server di latar belakang
+    function onQrDecoded(decodedText) {
       const code = String(decodedText || "").trim();
       if (!code) return;
+      const key = code.toLowerCase();
       const now = Date.now();
-      if (isScanInFlight) return;
-      if (code === lastScannedCode && now - lastScannedAt < 2500) return;
+      if (key === lastAlertCode && now - lastAlertAt < 2000) return;
 
-      isScanInFlight = true;
-      lastScannedCode = code;
-      lastScannedAt = now;
-
-      try { if (navigator.vibrate) navigator.vibrate(60); } catch {}
-      showScanToast("bg-blue-600", "Menyimpan absensi...", "NIS " + code);
-
-      try {
-        const resp = await callApi({
-          action: "absenQR",
-          nis: code,
-          dicatat_oleh: currentUser ? currentUser.nama_guru : "Guru",
-        });
-
-        if (!resp.success) {
-          showScanToast("bg-red-600", resp.message || "Gagal menyimpan absensi.", "", 1800);
-          lastScannedCode = "";
-          lastScannedAt = 0;
-        } else {
-          const log = resp.data.log;
-          recentScans.unshift(log);
-          renderRecentScans();
-          showScanToast(
-            "bg-emerald-600",
-            "Absensi Tersimpan!",
-            log.nama_siswa + " · Hadir (" + log.waktu.slice(0, 5) + ")",
-            1500
-          );
-        }
-      } catch (err) {
-        showScanToast("bg-red-600", err.message || "Koneksi terputus saat menyimpan.", "", 2000);
-        lastScannedCode = "";
-        lastScannedAt = 0;
-      } finally {
-        setTimeout(() => { isScanInFlight = false; }, 450);
+      const dt = getDeviceTimestamp();
+      const student = allStudents.find((s) => String(s.nis || "").toLowerCase() === key);
+      if (!student) {
+        lastAlertCode = key; lastAlertAt = now;
+        showScanToast("bg-red-600", "NIS Tidak Terdaftar", 'Kode "' + code + '" tidak ditemukan.', 1800);
+        return;
       }
+
+      if (todayLogsMap[key]) {
+        lastAlertCode = key; lastAlertAt = now;
+        const ex = todayLogsMap[key];
+        showScanToast("bg-amber-500", "Sudah Absen Hari Ini", student.nama_siswa + " · " + ex.status + " (" + ex.waktu.slice(0, 5) + ")", 1800);
+        return;
+      }
+
+      const tempLog = {
+        id_log: "TMP-" + now,
+        tanggal: dt.tanggal,
+        waktu: dt.waktu,
+        nis: student.nis,
+        nama_siswa: student.nama_siswa,
+        kelas: student.kelas,
+        status: "Hadir",
+        metode: "QR Scan",
+        dicatat_oleh: currentUser ? currentUser.nama_guru : "Guru",
+      };
+
+      todayLogsMap[key] = tempLog;
+      manualSelections[student.nis] = "Hadir";
+      lastAlertCode = key; lastAlertAt = now;
+      recentScans.unshift(tempLog);
+      renderRecentScans();
+      renderManualList();
+
+      try { if (navigator.vibrate) navigator.vibrate(50); } catch {}
+      showScanToast("bg-emerald-600", "Absensi Tersimpan!", student.nama_siswa + " · Hadir (" + dt.waktu.slice(0, 5) + ")", 1500);
+
+      scanQueue = scanQueue.then(async () => {
+        try {
+          const resp = await callApi({
+            action: "absenQR",
+            nis: student.nis,
+            dicatat_oleh: currentUser ? currentUser.nama_guru : "Guru",
+            tanggal: dt.tanggal,
+            waktu: dt.waktu,
+            timezone: dt.timezone,
+          });
+          if (!resp.success) {
+            if (resp.alreadyRecorded && resp.data && resp.data.log) {
+              todayLogsMap[key] = resp.data.log;
+              manualSelections[student.nis] = resp.data.log.status;
+              recentScans = recentScans.filter((r) => r.id_log !== tempLog.id_log);
+              renderRecentScans();
+              renderManualList();
+              showScanToast("bg-amber-500", "Sudah Absen Hari Ini", resp.message || student.nama_siswa, 2000);
+            } else {
+              delete todayLogsMap[key];
+              delete manualSelections[student.nis];
+              recentScans = recentScans.filter((r) => r.id_log !== tempLog.id_log);
+              renderRecentScans();
+              renderManualList();
+              showScanToast("bg-red-600", "Gagal Menyimpan", resp.message || student.nama_siswa, 2200);
+            }
+          } else if (resp.data && resp.data.log) {
+            todayLogsMap[key] = resp.data.log;
+            recentScans = recentScans.map((r) => r.id_log === tempLog.id_log ? resp.data.log : r);
+            renderRecentScans();
+          }
+        } catch (err) {
+          delete todayLogsMap[key];
+          delete manualSelections[student.nis];
+          recentScans = recentScans.filter((r) => r.id_log !== tempLog.id_log);
+          renderRecentScans();
+          renderManualList();
+          showScanToast("bg-red-600", "Koneksi Terputus", err.message || student.nama_siswa, 2200);
+        }
+      });
     }
 
     // ---------- Absensi Manual ----------
     async function loadSiswaData() {
       try {
-        const resp = await callApi({ action: "getSiswa" });
-        if (!resp.success) throw new Error(resp.message || "Gagal memuat data siswa.");
-        kelasList = resp.data.kelasList || [];
-        allStudents = resp.data.siswaList || [];
+        const dt = getDeviceTimestamp();
+        const [siswaResp, rekapResp] = await Promise.all([
+          callApi({ action: "getSiswa" }),
+          callApi({ action: "getRekap", tanggal: dt.tanggal }),
+        ]);
+        if (!siswaResp.success) throw new Error(siswaResp.message || "Gagal memuat data siswa.");
+        kelasList = siswaResp.data.kelasList || [];
+        allStudents = siswaResp.data.siswaList || [];
+
+        todayLogsMap = {};
+        if (rekapResp && rekapResp.success && Array.isArray(rekapResp.data)) {
+          rekapResp.data.forEach((log) => {
+            const key = String(log.nis || "").toLowerCase();
+            if (key && !todayLogsMap[key]) {
+              todayLogsMap[key] = log;
+              manualSelections[log.nis] = log.status;
+              if (log.metode === "QR Scan") recentScans.push(log);
+            }
+          });
+        }
+        renderRecentScans();
 
         const select = $("manual-kelas");
         select.innerHTML = "";
@@ -871,7 +947,8 @@
       const inClass = allStudents.filter((s) => !kelas || s.kelas === kelas);
       let h = 0, i = 0, s = 0, a = 0;
       inClass.forEach((st) => {
-        const val = manualSelections[st.nis];
+        const rec = todayLogsMap[String(st.nis).toLowerCase()];
+        const val = rec ? rec.status : "";
         if (val === "Hadir") h++;
         else if (val === "Izin") i++;
         else if (val === "Sakit") s++;
@@ -899,19 +976,23 @@
       ];
 
       container.innerHTML = list.map((st) => {
-        const selected = manualSelections[st.nis] || "";
+        const key = String(st.nis).toLowerCase();
+        const rec = todayLogsMap[key];
+        const isLocked = Boolean(rec);
         const rowState = manualRowState[st.nis] || "";
         let stateHtml = "";
         if (rowState === "saving") stateHtml = '<span class="text-blue-600 font-sans font-medium">Menyimpan...</span>';
-        else if (rowState === "saved") stateHtml = '<span class="text-emerald-700 font-sans font-medium">Tersimpan</span>';
         else if (rowState === "error") stateHtml = '<span class="text-red-600 font-sans font-medium">Gagal</span>';
+        else if (rec) stateHtml = '<span class="text-emerald-700 font-sans font-medium">' + escapeHtml(rec.metode || "Tercatat") + ' · ' + escapeHtml(rec.waktu.slice(0, 5)) + '</span>';
 
         const buttons = statuses.map((btn) => {
-          const isActive = selected === btn.key;
+          const isActive = rec && rec.status === btn.key;
           const cls = isActive
             ? btn.active
+            : isLocked
+            ? "bg-slate-50 text-slate-300 border-slate-100 cursor-not-allowed"
             : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50";
-          return '<button type="button" data-nis="' + escapeHtml(st.nis) + '" data-status="' + btn.key + '" class="status-btn h-9 px-2.5 sm:px-3 rounded-lg border text-xs font-semibold transition ' + cls + '">' + btn.key + '</button>';
+          return '<button type="button" ' + (isLocked && !isActive ? 'disabled ' : '') + 'data-nis="' + escapeHtml(st.nis) + '" data-status="' + btn.key + '" class="status-btn h-9 px-2.5 sm:px-3 rounded-lg border text-xs font-semibold transition ' + cls + '">' + btn.key + '</button>';
         }).join("");
 
         return (
@@ -937,15 +1018,27 @@
       });
     }
 
-    // Auto-simpan per siswa setiap kali tombol Hadir/Izin/Sakit/Alpa diklik
+    // Auto-simpan per siswa (maks 1x per hari, waktu lokal HP)
     async function autoSaveStudentStatus(nis, status) {
       const student = allStudents.find((s) => s.nis === nis);
       if (!student) return;
+      const key = String(nis).toLowerCase();
+      if (todayLogsMap[key]) return;
 
-      const prevStatus = manualSelections[nis];
-      const token = (manualRequestToken[nis] || 0) + 1;
-      manualRequestToken[nis] = token;
+      const dt = getDeviceTimestamp();
+      const tempLog = {
+        id_log: "TMP-M-" + Date.now(),
+        tanggal: dt.tanggal,
+        waktu: dt.waktu,
+        nis: student.nis,
+        nama_siswa: student.nama_siswa,
+        kelas: student.kelas,
+        status: status,
+        metode: "Manual",
+        dicatat_oleh: currentUser ? currentUser.nama_guru : "Guru",
+      };
 
+      todayLogsMap[key] = tempLog;
       manualSelections[nis] = status;
       manualRowState[nis] = "saving";
       $("manual-feedback").classList.add("hidden");
@@ -956,15 +1049,29 @@
           action: "absenManual",
           data: [{ nis: student.nis, nama_siswa: student.nama_siswa, kelas: student.kelas, status: status }],
           dicatat_oleh: currentUser ? currentUser.nama_guru : "Guru",
+          tanggal: dt.tanggal,
+          waktu: dt.waktu,
+          timezone: dt.timezone,
         });
-        if (manualRequestToken[nis] !== token) return;
-        if (!resp.success) throw new Error(resp.message || "Gagal menyimpan absensi.");
-        manualRowState[nis] = "saved";
+        if (!resp.success) {
+          delete todayLogsMap[key];
+          delete manualSelections[nis];
+          manualRowState[nis] = resp.alreadyRecorded ? "" : "error";
+          renderManualList();
+          const feedback = $("manual-feedback");
+          feedback.className = "mt-4 rounded-xl px-4 py-3 text-sm font-medium " + (resp.alreadyRecorded ? "bg-amber-50 border border-amber-200 text-amber-800" : "bg-red-50 border border-red-200 text-red-700");
+          feedback.textContent = resp.message || "Gagal menyimpan absensi.";
+          feedback.classList.remove("hidden");
+          return;
+        }
+        if (resp.data && resp.data.logs && resp.data.logs[0]) {
+          todayLogsMap[key] = resp.data.logs[0];
+        }
+        manualRowState[nis] = "";
         renderManualList();
       } catch (err) {
-        if (manualRequestToken[nis] !== token) return;
-        if (prevStatus) manualSelections[nis] = prevStatus;
-        else delete manualSelections[nis];
+        delete todayLogsMap[key];
+        delete manualSelections[nis];
         manualRowState[nis] = "error";
         renderManualList();
         const feedback = $("manual-feedback");
@@ -979,14 +1086,20 @@
 
     $("btn-mark-all-hadir").addEventListener("click", async () => {
       const kelas = $("manual-kelas").value;
-      const targets = allStudents.filter((st) => !kelas || st.kelas === kelas);
-      if (!targets.length) return;
+      const targets = allStudents.filter((st) => (!kelas || st.kelas === kelas) && !todayLogsMap[String(st.nis).toLowerCase()]);
+      if (!targets.length) {
+        const feedback = $("manual-feedback");
+        feedback.className = "mt-4 rounded-xl px-4 py-3 text-sm font-medium bg-amber-50 border border-amber-200 text-amber-800";
+        feedback.textContent = "Semua siswa di kelas ini sudah absen hari ini.";
+        feedback.classList.remove("hidden");
+        return;
+      }
 
+      const dt = getDeviceTimestamp();
       const btn = $("btn-mark-all-hadir");
       btn.disabled = true;
       btn.textContent = "Menyimpan...";
       targets.forEach((st) => {
-        manualSelections[st.nis] = "Hadir";
         manualRowState[st.nis] = "saving";
       });
       renderManualList();
@@ -1002,12 +1115,19 @@
           action: "absenManual",
           data: items,
           dicatat_oleh: currentUser ? currentUser.nama_guru : "Guru",
+          tanggal: dt.tanggal,
+          waktu: dt.waktu,
+          timezone: dt.timezone,
         });
-        if (!resp.success) throw new Error(resp.message || "Gagal menyimpan semua siswa.");
-        targets.forEach((st) => { manualRowState[st.nis] = "saved"; });
+        if (!resp.success) throw new Error(resp.message || "Gagal menyimpan siswa.");
+        (resp.data.logs || []).forEach((log) => {
+          todayLogsMap[String(log.nis).toLowerCase()] = log;
+          manualSelections[log.nis] = log.status;
+        });
+        targets.forEach((st) => { manualRowState[st.nis] = ""; });
         const feedback = $("manual-feedback");
         feedback.className = "mt-4 rounded-xl px-4 py-3 text-sm font-medium bg-emerald-50 border border-emerald-200 text-emerald-800";
-        feedback.textContent = "Semua siswa (" + targets.length + ") otomatis tersimpan Hadir.";
+        feedback.textContent = resp.message || ("Berhasil menyimpan " + (resp.data.count || 0) + " siswa.");
         feedback.classList.remove("hidden");
       } catch (err) {
         targets.forEach((st) => { manualRowState[st.nis] = "error"; });
